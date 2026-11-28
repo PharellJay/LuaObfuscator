@@ -3,20 +3,35 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Lua Obfuscator – free online Lua code obfuscator</title>
-<meta name="description" content="Obfuscate Lua code online for free – runs entirely in your browser, nothing is uploaded." />
+<title>Lua Obfuscator – free online Lua code obfuscator &amp; protector</title>
+<meta name="description" content="Free online Lua obfuscator: protect and obfuscate Lua scripts with variable renaming, string encryption, control-flow flattening and a bytecode VM. Runs entirely in your browser — your code is never uploaded. Works with Lua 5.1–5.4, LuaJIT and Roblox Luau." />
+<meta name="keywords" content="lua obfuscator, obfuscate lua, lua code protection, lua script protector, online lua obfuscator, free lua obfuscator, lua bytecode vm, lua minifier, luau obfuscator, roblox lua obfuscator" />
+<meta name="author" content="Pharell Jay Jeyakumar" />
+<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" />
+<meta name="theme-color" content="#0e1116" media="(prefers-color-scheme: dark)" />
+<meta name="theme-color" content="#f4f6fa" media="(prefers-color-scheme: light)" />
 <link rel="canonical" href="https://luaobfuscator.pharelljay.me/" />
+<link rel="icon" href="favicon.svg" type="image/svg+xml" />
+<link rel="apple-touch-icon" href="favicon.svg" />
+<!-- Faster first load of the Lua engine (Core Web Vitals) -->
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
+<link rel="dns-prefetch" href="https://cdn.jsdelivr.net" />
 <!-- Link previews (Discord, LinkedIn, ...) -->
 <meta property="og:type" content="website" />
 <meta property="og:url" content="https://luaobfuscator.pharelljay.me/" />
 <meta property="og:site_name" content="Lua Obfuscator" />
-<meta property="og:title" content="Lua Obfuscator – free online Lua code obfuscator" />
-<meta property="og:description" content="Obfuscate Lua code online for free – runs entirely in your browser, nothing is uploaded." />
+<meta property="og:locale" content="en_US" />
+<meta property="og:title" content="Lua Obfuscator – free online Lua code obfuscator &amp; protector" />
+<meta property="og:description" content="Protect and obfuscate Lua scripts for free, right in your browser — nothing is uploaded. Variable renaming, string encryption, control-flow flattening and a bytecode VM." />
 <meta property="og:image" content="https://luaobfuscator.pharelljay.me/og-image.png" />
 <meta property="og:image:width" content="1200" />
 <meta property="og:image:height" content="630" />
 <meta property="og:image:alt" content="Lua Obfuscator: a Lua snippet and its obfuscated output" />
 <meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:title" content="Lua Obfuscator – free online Lua code obfuscator &amp; protector" />
+<meta name="twitter:description" content="Protect and obfuscate Lua scripts for free, right in your browser — nothing is uploaded." />
+<meta name="twitter:image" content="https://luaobfuscator.pharelljay.me/og-image.png" />
+<meta name="twitter:image:alt" content="Lua Obfuscator: a Lua snippet and its obfuscated output" />
 <!-- Structured data for search engines: a free web app, by the author of pharelljay.me -->
 <script type="application/ld+json">
 {
@@ -24,12 +39,75 @@
   "@type": "WebApplication",
   "name": "Lua Obfuscator",
   "url": "https://luaobfuscator.pharelljay.me/",
-  "description": "Obfuscate Lua code online for free – runs entirely in your browser, nothing is uploaded.",
+  "description": "Free online Lua obfuscator: protect and obfuscate Lua scripts with variable renaming, string encryption, control-flow flattening and a bytecode VM. Runs entirely in your browser — your code is never uploaded.",
   "applicationCategory": "DeveloperApplication",
   "operatingSystem": "Any (web browser)",
+  "browserRequirements": "Requires a modern browser with JavaScript and WebAssembly support",
+  "inLanguage": "en",
+  "isAccessibleForFree": true,
+  "image": "https://luaobfuscator.pharelljay.me/og-image.png",
+  "screenshot": "https://luaobfuscator.pharelljay.me/og-image.png",
+  "featureList": [
+    "Variable and identifier renaming",
+    "String splitting and encryption",
+    "Numeric literal obfuscation",
+    "Dead-code injection",
+    "Control-flow flattening",
+    "Bytecode virtual machine (VM)",
+    "Constant pooling and minification",
+    "Runs entirely client-side — code is never uploaded"
+  ],
   "offers": { "@type": "Offer", "price": "0", "priceCurrency": "EUR" },
   "author": { "@type": "Person", "name": "Pharell Jay Jeyakumar", "url": "https://pharelljay.me/" },
   "sameAs": ["https://github.com/PharellJay/LuaObfuscator"]
+}
+</script>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  "mainEntity": [
+    {
+      "@type": "Question",
+      "name": "What is a Lua obfuscator?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "A Lua obfuscator transforms readable Lua source code into a functionally identical but hard-to-read version. It renames variables, encrypts and splits strings, injects dead code, flattens control flow and can compile functions to a bytecode VM, making your scripts much harder to reverse-engineer or steal while they still run exactly the same."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Is this Lua obfuscator free?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Yes. The Lua Obfuscator is completely free to use, with no sign-up and no limits, and the full source code is open source on GitHub under the MIT License."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Is my Lua code uploaded to a server?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "No. The obfuscator runs entirely in your browser using the Fengari Lua interpreter. The files you drop or the code you paste are read and processed locally on your device, and the obfuscated output is generated there. Your code is never uploaded or stored anywhere outside your browser."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Which Lua versions does it support?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "The obfuscated output is ordinary native Lua that runs on Lua 5.1 through 5.4, LuaJIT and Roblox Luau. No runtime library or loader is required to execute the result."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Can obfuscated Lua be reversed?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Obfuscation raises the cost of understanding and modifying your code, but no obfuscator makes code impossible to reverse-engineer. Using stronger passes such as control-flow flattening and the bytecode VM makes analysis significantly harder at the cost of larger, slower output."
+      }
+    }
+  ]
 }
 </script>
 <link rel="stylesheet" href="styles.css" />
@@ -177,6 +255,59 @@
     <div id="results" class="results" aria-live="polite"></div>
   </section>
 </main>
+
+<section class="seo" aria-labelledby="aboutHeading">
+  <div class="seo-inner">
+    <h2 id="aboutHeading">Free online Lua obfuscator</h2>
+    <p>
+      <strong>Lua Obfuscator</strong> is a free, open-source tool that protects your Lua scripts by turning
+      readable source code into a functionally identical but hard-to-read version. It renames variables,
+      splits and encrypts strings, obfuscates numeric literals, injects dead code, flattens control flow and
+      can compile functions to a <em>bytecode virtual machine</em> — so your code is much harder to
+      reverse-engineer or copy while it still runs exactly the same.
+    </p>
+    <p>
+      Everything happens <strong>in your browser</strong>: the files you drop or the code you paste never
+      leave your device. The obfuscated output is ordinary native Lua that works with Lua 5.1–5.4, LuaJIT and
+      Roblox&nbsp;Luau, with no runtime loader required.
+    </p>
+
+    <h2 id="faqHeading">Frequently asked questions</h2>
+    <div class="faq">
+      <details>
+        <summary>What is a Lua obfuscator?</summary>
+        <p>A Lua obfuscator transforms readable Lua source code into a functionally identical but hard-to-read
+          version. It renames variables, encrypts and splits strings, injects dead code, flattens control flow
+          and can compile functions to a bytecode VM, making your scripts much harder to reverse-engineer or
+          steal while they still run exactly the same.</p>
+      </details>
+      <details>
+        <summary>Is this Lua obfuscator free?</summary>
+        <p>Yes. The Lua Obfuscator is completely free to use, with no sign-up and no limits, and the full
+          source code is <a href="https://github.com/PharellJay/LuaObfuscator">open source on GitHub</a> under
+          the MIT License.</p>
+      </details>
+      <details>
+        <summary>Is my Lua code uploaded to a server?</summary>
+        <p>No. The obfuscator runs entirely in your browser using the Fengari Lua interpreter. The files you
+          drop or the code you paste are read and processed locally on your device, and the obfuscated output
+          is generated there. Your code is never uploaded or stored anywhere outside your browser — see the
+          <a href="privacy.html">privacy policy</a>.</p>
+      </details>
+      <details>
+        <summary>Which Lua versions does it support?</summary>
+        <p>The obfuscated output is ordinary native Lua that runs on Lua 5.1 through 5.4, LuaJIT and Roblox
+          Luau. No runtime library or loader is required to execute the result.</p>
+      </details>
+      <details>
+        <summary>Can obfuscated Lua be reversed?</summary>
+        <p>Obfuscation raises the cost of understanding and modifying your code, but no obfuscator makes code
+          impossible to reverse-engineer. Using stronger passes such as control-flow flattening and the
+          bytecode VM makes analysis significantly harder at the cost of larger, slower output.</p>
+      </details>
+    </div>
+  </div>
+</section>
 
 <footer class="foot">
   <span>Runs the real <a href="https://github.com/PharellJay/LuaObfuscator" rel="noopener">Lua obfuscator</a> in-browser via <a href="https://fengari.io/" rel="noopener">Fengari</a>. Output is ordinary native Lua 5.3+.</span>
