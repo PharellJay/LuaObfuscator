@@ -87,10 +87,11 @@ local function isProtectedPosition(tokens, i, delimStack)
     return false
 end
 
--- Helper: scan forward from `startIdx` to find matching closing `)`
-local function findMatchingParen(tokens, startIdx)
+-- Helper: scan forward from `startIdx` (up to `toIdx`) to find matching closing `)`
+local function findMatchingParen(tokens, startIdx, toIdx)
+    local limit = toIdx or #tokens
     local depth = 0
-    for i = startIdx, #tokens do
+    for i = startIdx, limit do
         if isSym(tokens[i], "(") then
             depth = depth + 1
         elseif isSym(tokens[i], ")") then
@@ -98,7 +99,7 @@ local function findMatchingParen(tokens, startIdx)
             if depth == 0 then return i end
         end
     end
-    return #tokens
+    return limit
 end
 
 local BINOPS = {
@@ -231,20 +232,31 @@ local function renameTokenRange(tokens, fromIdx, toIdx, scopeStack)
     if not tokens or fromIdx > toIdx then return end
 
     local delimStack = {}
-    local inlineScopes = {} -- entries: { kind = "function"|"block"|"for"|"while"|"if"|"repeat", expectDo = bool }
+    local inlineScopes = {} -- entries: { kind = ..., expectDo = bool, delimDepth = int }
     local initialScopeDepth = #scopeStack
 
     local function pushInlineScope(kind, expectDo)
         local sc = newScope()
         table.insert(scopeStack, sc)
-        table.insert(inlineScopes, { kind = kind, expectDo = expectDo == true })
+        local dDepth = #delimStack
+        if kind == "function" then
+            -- Isolate function body from any enclosing `{ ... }` table constructor
+            -- so `; x = 2` inside `{ f = function() local x = 1; x = 2 end }` is not mistaken for a table key.
+            delimStack[#delimStack + 1] = "fn"
+        end
+        table.insert(inlineScopes, { kind = kind, expectDo = expectDo == true, delimDepth = dDepth })
         return sc
     end
 
     local function popInlineScope()
         if #inlineScopes > 0 then
-            table.remove(inlineScopes)
+            local top = table.remove(inlineScopes)
             table.remove(scopeStack)
+            if top.kind == "function" then
+                while #delimStack > top.delimDepth do
+                    delimStack[#delimStack] = nil
+                end
+            end
         end
     end
 
@@ -257,12 +269,14 @@ local function renameTokenRange(tokens, fromIdx, toIdx, scopeStack)
             i = i + 1
 
         elseif isSym(tok, "}") or isSym(tok, "]") or isSym(tok, ")") then
-            if #delimStack > 0 then delimStack[#delimStack] = nil end
+            if #delimStack > 0 and delimStack[#delimStack] ~= "fn" then
+                delimStack[#delimStack] = nil
+            end
             i = i + 1
 
         -- Inline anonymous function expression: `function(...) ... end`
-        elseif isKw(tok, "function") and isSym(tokens[i + 1], "(") then
-            local closeParen = findMatchingParen(tokens, i + 1)
+        elseif isKw(tok, "function") and i + 1 <= toIdx and isSym(tokens[i + 1], "(") then
+            local closeParen = findMatchingParen(tokens, i + 1, toIdx)
             local fnScope = pushInlineScope("function", false)
             for p = i + 2, closeParen - 1 do
                 if tokens[p].type == "IDENTIFIER" then
@@ -273,15 +287,42 @@ local function renameTokenRange(tokens, fromIdx, toIdx, scopeStack)
             end
             i = closeParen + 1
 
+        -- Named function statement inside an inline function body: `function a.b:c(...) ... end`
+        elseif #inlineScopes > 0 and isKw(tok, "function") then
+            local parenIdx = nil
+            local isColon = false
+            for j = i + 1, toIdx do
+                if isSym(tokens[j], "(") then parenIdx = j; break end
+                if isSym(tokens[j], ":") then isColon = true end
+            end
+            if parenIdx then
+                if parenIdx - 1 >= i + 1 then
+                    renameTokenRange(tokens, i + 1, parenIdx - 1, scopeStack)
+                end
+                local closeParen = findMatchingParen(tokens, parenIdx, toIdx)
+                local fnScope = pushInlineScope("function", false)
+                if isColon then fnScope.map["self"] = "self" end
+                for p = parenIdx + 1, closeParen - 1 do
+                    if tokens[p].type == "IDENTIFIER" then
+                        addToScopeForce(fnScope, tokens[p].value)
+                        local mapped = findInScopes(scopeStack, tokens[p].value)
+                        if mapped then tokens[p].value = mapped end
+                    end
+                end
+                i = closeParen + 1
+            else
+                i = i + 1
+            end
+
         -- Statements inside an inline anonymous function body
         elseif #inlineScopes > 0 and isKw(tok, "local") then
-            if isKw(tokens[i + 1], "function") and tokens[i + 2] and tokens[i + 2].type == "IDENTIFIER" then
+            if i + 2 <= toIdx and isKw(tokens[i + 1], "function") and tokens[i + 2].type == "IDENTIFIER" then
                 local fname = tokens[i + 2].value
                 addToScopeForce(scopeStack[#scopeStack], fname)
                 local mapped = findInScopes(scopeStack, fname)
                 if mapped then tokens[i + 2].value = mapped end
-                if isSym(tokens[i + 3], "(") then
-                    local closeParen = findMatchingParen(tokens, i + 3)
+                if i + 3 <= toIdx and isSym(tokens[i + 3], "(") then
+                    local closeParen = findMatchingParen(tokens, i + 3, toIdx)
                     local fnScope = pushInlineScope("function", false)
                     for p = i + 4, closeParen - 1 do
                         if tokens[p].type == "IDENTIFIER" then
@@ -302,10 +343,10 @@ local function renameTokenRange(tokens, fromIdx, toIdx, scopeStack)
                     if tokens[j].type == "IDENTIFIER" then
                         lhsNames[#lhsNames + 1] = j
                         j = j + 1
-                        if isSym(tokens[j], "<") and tokens[j + 1] and isSym(tokens[j + 2], ">") then
+                        if j + 2 <= toIdx and isSym(tokens[j], "<") and isSym(tokens[j + 2], ">") then
                             j = j + 3
                         end
-                        if isSym(tokens[j], ",") then
+                        if j <= toIdx and isSym(tokens[j], ",") then
                             j = j + 1
                         else
                             break
@@ -314,7 +355,7 @@ local function renameTokenRange(tokens, fromIdx, toIdx, scopeStack)
                         break
                     end
                 end
-                if isSym(tokens[j], "=") then
+                if j <= toIdx and isSym(tokens[j], "=") then
                     -- Rename RHS in enclosing scope BEFORE declaring LHS bindings
                     local rhsEnd = findInlineExprEnd(tokens, j + 1, toIdx, true)
                     renameTokenRange(tokens, j + 1, rhsEnd, scopeStack)
