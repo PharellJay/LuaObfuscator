@@ -4,7 +4,7 @@ local PROTECTED_NAMES = {
     ["in"] = true, ["repeat"] = true, ["until"] = true, ["while"] = true,
     ["for"] = true, ["do"] = true, ["end"] = true, ["if"] = true,
     ["then"] = true, ["else"] = true, ["elseif"] = true, ["return"] = true,
-    ["break"] = true, ["local"] = true,
+    ["break"] = true, ["local"] = true, ["goto"] = true,
 }
 
 -- Uses global GenerateRandomName from Utils.lua
@@ -41,35 +41,451 @@ local function findInScopes(scopeStack, name)
     return nil
 end
 
--- Extract identifier names from a token list
-local function collectIdentifiers(tokens)
-    local names = {}
-    for _, tok in ipairs(tokens or {}) do
-        if tok.type == "IDENTIFIER" then
-            table.insert(names, tok.value)
-        end
-    end
-    return names
+local function isSym(tok, v)
+    return tok and tok.type == "SYMBOL" and tok.value == v
 end
 
--- Replace identifiers in a token list using scope stack
-local function renameTokens(tokens, scopeStack)
-    for _, tok in ipairs(tokens or {}) do
-        if tok.type == "IDENTIFIER" then
-            local mapped = findInScopes(scopeStack, tok.value)
-            if mapped then
-                tok.value = mapped
+local function isKw(tok, v)
+    return tok and tok.type == "KEYWORD" and tok.value == v
+end
+
+-- Returns true if tokens[i] is a Lua 5.4 variable attribute (<const> or <close>).
+local function isLua54Attrib(tokens, i)
+    local tok = tokens[i]
+    if not tok or tok.type ~= "IDENTIFIER" then return false end
+    if tok.value ~= "const" and tok.value ~= "close" then return false end
+    return isSym(tokens[i - 1], "<") and isSym(tokens[i + 1], ">")
+end
+
+-- Returns true if tokens[i] is a non-variable identifier (field, method, table key, label, attribute).
+local function isProtectedPosition(tokens, i, delimStack)
+    local prev = tokens[i - 1]
+    local nextTok = tokens[i + 1]
+
+    -- Field access (`a.b`) or method call (`a:b`)
+    if isSym(prev, ".") or isSym(prev, ":") then
+        return true
+    end
+
+    -- Goto target (`goto lbl`) or label declaration (`::lbl::`)
+    if isKw(prev, "goto") or isSym(prev, "::") then
+        return true
+    end
+
+    -- Lua 5.4 attribute (`<const>` / `<close>`)
+    if isLua54Attrib(tokens, i) then
+        return true
+    end
+
+    -- Table constructor literal key (`{ key = val }`), only directly inside `{ ... }`
+    if delimStack[#delimStack] == "{" and isSym(nextTok, "=") then
+        if isSym(prev, "{") or isSym(prev, ",") or isSym(prev, ";") then
+            return true
+        end
+    end
+
+    return false
+end
+
+-- Helper: scan forward from `startIdx` (up to `toIdx`) to find matching closing `)`
+local function findMatchingParen(tokens, startIdx, toIdx)
+    local limit = toIdx or #tokens
+    local depth = 0
+    for i = startIdx, limit do
+        if isSym(tokens[i], "(") then
+            depth = depth + 1
+        elseif isSym(tokens[i], ")") then
+            depth = depth - 1
+            if depth == 0 then return i end
+        end
+    end
+    return limit
+end
+
+local BINOPS = {
+    ["+"] = true, ["-"] = true, ["*"] = true, ["/"] = true, ["//"] = true,
+    ["%"] = true, ["^"] = true, ["&"] = true, ["|"] = true, ["~"] = true,
+    ["<<"] = true, [">>"] = true, [".."] = true, ["<"] = true, ["<="] = true,
+    [">"] = true, [">="] = true, ["=="] = true, ["~="] = true,
+}
+
+local UNOPS = { ["-"] = true, ["#"] = true, ["~"] = true }
+
+-- Grammar-accurate scan for the end of a Lua expression (or comma-separated explist)
+-- inside an inline function token slice. Stops precisely at the next statement boundary
+-- even when statements have no separating semicolon (e.g. `local dt = f(x) obj:m(dt)`).
+local function findInlineExprEnd(tokens, startIdx, toIdx, allowComma)
+    local paren, brace, bracket = 0, 0, 0
+    local fnBlockStack = {} -- tracks blocks inside nested `function(...) ... end` expressions
+    local expectOp = false  -- false: expecting operand/unop; true: just finished an operand
+
+    local i = startIdx
+    while i <= toIdx do
+        local tok = tokens[i]
+
+        -- Inside a nested `function(...) ... end` expression within the RHS
+        if #fnBlockStack > 0 then
+            if isSym(tok, "(") then paren = paren + 1
+            elseif isSym(tok, ")") and paren > 0 then paren = paren - 1
+            elseif isSym(tok, "{") then brace = brace + 1
+            elseif isSym(tok, "}") and brace > 0 then brace = brace - 1
+            elseif isSym(tok, "[") then bracket = bracket + 1
+            elseif isSym(tok, "]") and bracket > 0 then bracket = bracket - 1
+            elseif isKw(tok, "function") or isKw(tok, "if") or isKw(tok, "repeat") then
+                fnBlockStack[#fnBlockStack + 1] = { expectDo = false }
+            elseif isKw(tok, "while") or isKw(tok, "for") then
+                fnBlockStack[#fnBlockStack + 1] = { expectDo = true }
+            elseif isKw(tok, "do") then
+                local top = fnBlockStack[#fnBlockStack]
+                if top and top.expectDo then
+                    top.expectDo = false
+                else
+                    fnBlockStack[#fnBlockStack + 1] = { expectDo = false }
+                end
+            elseif isKw(tok, "end") or isKw(tok, "until") then
+                fnBlockStack[#fnBlockStack] = nil
+                if #fnBlockStack == 0 then
+                    expectOp = true
+                end
+            end
+            i = i + 1
+
+        -- Inside `( ... )`, `{ ... }`, `[ ... ]`
+        elseif paren > 0 or brace > 0 or bracket > 0 then
+            if isSym(tok, "(") then paren = paren + 1
+            elseif isSym(tok, ")") then
+                paren = paren - 1
+                if paren == 0 and brace == 0 and bracket == 0 then expectOp = true end
+            elseif isSym(tok, "{") then brace = brace + 1
+            elseif isSym(tok, "}") then
+                brace = brace - 1
+                if paren == 0 and brace == 0 and bracket == 0 then expectOp = true end
+            elseif isSym(tok, "[") then bracket = bracket + 1
+            elseif isSym(tok, "]") then
+                bracket = bracket - 1
+                if paren == 0 and brace == 0 and bracket == 0 then expectOp = true end
+            end
+            i = i + 1
+
+        -- Top-level of the expression / explist
+        else
+            if not expectOp then
+                if tok.type == "NUMBER" or tok.type == "STRING" or tok.type == "IDENTIFIER"
+                    or isKw(tok, "true") or isKw(tok, "false") or isKw(tok, "nil") or isSym(tok, "...") then
+                    expectOp = true
+                    i = i + 1
+                elseif isKw(tok, "not") or (tok.type == "SYMBOL" and UNOPS[tok.value]) then
+                    i = i + 1
+                elseif isSym(tok, "(") then
+                    paren = 1
+                    i = i + 1
+                elseif isSym(tok, "{") then
+                    brace = 1
+                    i = i + 1
+                elseif isKw(tok, "function") then
+                    fnBlockStack[1] = { expectDo = false }
+                    i = i + 1
+                else
+                    return i - 1
+                end
+            else
+                -- Operand finished: continue ONLY on binary operators, comma (if explist), or postfix chains
+                if (tok.type == "SYMBOL" and BINOPS[tok.value]) or isKw(tok, "and") or isKw(tok, "or") then
+                    expectOp = false
+                    i = i + 1
+                elseif allowComma and isSym(tok, ",") then
+                    expectOp = false
+                    i = i + 1
+                elseif isSym(tok, ".") or isSym(tok, ":") then
+                    -- Field/method name follows
+                    if i + 1 <= toIdx and tokens[i + 1].type == "IDENTIFIER" then
+                        i = i + 2
+                    else
+                        return i - 1
+                    end
+                elseif isSym(tok, "[") then
+                    bracket = 1
+                    i = i + 1
+                elseif isSym(tok, "(") then
+                    paren = 1
+                    i = i + 1
+                elseif isSym(tok, "{") then
+                    brace = 1
+                    i = i + 1
+                elseif tok.type == "STRING" then
+                    -- Call sugar `f "str"`
+                    i = i + 1
+                else
+                    return i - 1
+                end
             end
         end
     end
+
+    return toIdx
 end
 
--- Extract 'local' variable names from a LocalStatement
+-- Scope- and syntax-aware identifier renamer over a token slice.
+-- Protects table keys, field/method names, labels, Lua 5.4 attributes, and
+-- properly scopes inline anonymous functions (`function(...) ... end`) embedded in expressions.
+local function renameTokenRange(tokens, fromIdx, toIdx, scopeStack)
+    if not tokens or fromIdx > toIdx then return end
+
+    local delimStack = {}
+    local inlineScopes = {} -- entries: { kind = ..., expectDo = bool, delimDepth = int }
+    local initialScopeDepth = #scopeStack
+
+    local function pushInlineScope(kind, expectDo)
+        local sc = newScope()
+        table.insert(scopeStack, sc)
+        local dDepth = #delimStack
+        if kind == "function" then
+            -- Isolate function body from any enclosing `{ ... }` table constructor
+            -- so `; x = 2` inside `{ f = function() local x = 1; x = 2 end }` is not mistaken for a table key.
+            delimStack[#delimStack + 1] = "fn"
+        end
+        table.insert(inlineScopes, { kind = kind, expectDo = expectDo == true, delimDepth = dDepth })
+        return sc
+    end
+
+    local function popInlineScope()
+        if #inlineScopes > 0 then
+            local top = table.remove(inlineScopes)
+            table.remove(scopeStack)
+            if top.kind == "function" then
+                while #delimStack > top.delimDepth do
+                    delimStack[#delimStack] = nil
+                end
+            end
+        end
+    end
+
+    local i = fromIdx
+    while i <= toIdx do
+        local tok = tokens[i]
+
+        if isSym(tok, "{") or isSym(tok, "[") or isSym(tok, "(") then
+            delimStack[#delimStack + 1] = tok.value
+            i = i + 1
+
+        elseif isSym(tok, "}") or isSym(tok, "]") or isSym(tok, ")") then
+            if #delimStack > 0 and delimStack[#delimStack] ~= "fn" then
+                delimStack[#delimStack] = nil
+            end
+            i = i + 1
+
+        -- Inline anonymous function expression: `function(...) ... end`
+        elseif isKw(tok, "function") and i + 1 <= toIdx and isSym(tokens[i + 1], "(") then
+            local closeParen = findMatchingParen(tokens, i + 1, toIdx)
+            local fnScope = pushInlineScope("function", false)
+            for p = i + 2, closeParen - 1 do
+                if tokens[p].type == "IDENTIFIER" then
+                    addToScopeForce(fnScope, tokens[p].value)
+                    local mapped = findInScopes(scopeStack, tokens[p].value)
+                    if mapped then tokens[p].value = mapped end
+                end
+            end
+            i = closeParen + 1
+
+        -- Named function statement inside an inline function body: `function a.b:c(...) ... end`
+        elseif #inlineScopes > 0 and isKw(tok, "function") then
+            local parenIdx = nil
+            local isColon = false
+            for j = i + 1, toIdx do
+                if isSym(tokens[j], "(") then parenIdx = j; break end
+                if isSym(tokens[j], ":") then isColon = true end
+            end
+            if parenIdx then
+                if parenIdx - 1 >= i + 1 then
+                    renameTokenRange(tokens, i + 1, parenIdx - 1, scopeStack)
+                end
+                local closeParen = findMatchingParen(tokens, parenIdx, toIdx)
+                local fnScope = pushInlineScope("function", false)
+                if isColon then fnScope.map["self"] = "self" end
+                for p = parenIdx + 1, closeParen - 1 do
+                    if tokens[p].type == "IDENTIFIER" then
+                        addToScopeForce(fnScope, tokens[p].value)
+                        local mapped = findInScopes(scopeStack, tokens[p].value)
+                        if mapped then tokens[p].value = mapped end
+                    end
+                end
+                i = closeParen + 1
+            else
+                i = i + 1
+            end
+
+        -- Statements inside an inline anonymous function body
+        elseif #inlineScopes > 0 and isKw(tok, "local") then
+            if i + 2 <= toIdx and isKw(tokens[i + 1], "function") and tokens[i + 2].type == "IDENTIFIER" then
+                local fname = tokens[i + 2].value
+                addToScopeForce(scopeStack[#scopeStack], fname)
+                local mapped = findInScopes(scopeStack, fname)
+                if mapped then tokens[i + 2].value = mapped end
+                if i + 3 <= toIdx and isSym(tokens[i + 3], "(") then
+                    local closeParen = findMatchingParen(tokens, i + 3, toIdx)
+                    local fnScope = pushInlineScope("function", false)
+                    for p = i + 4, closeParen - 1 do
+                        if tokens[p].type == "IDENTIFIER" then
+                            addToScopeForce(fnScope, tokens[p].value)
+                            local pm = findInScopes(scopeStack, tokens[p].value)
+                            if pm then tokens[p].value = pm end
+                        end
+                    end
+                    i = closeParen + 1
+                else
+                    i = i + 3
+                end
+            else
+                -- Scan LHS: `local a [<const>], b [= ...]`
+                local lhsNames = {}
+                local j = i + 1
+                while j <= toIdx do
+                    if tokens[j].type == "IDENTIFIER" then
+                        lhsNames[#lhsNames + 1] = j
+                        j = j + 1
+                        if j + 2 <= toIdx and isSym(tokens[j], "<") and isSym(tokens[j + 2], ">") then
+                            j = j + 3
+                        end
+                        if j <= toIdx and isSym(tokens[j], ",") then
+                            j = j + 1
+                        else
+                            break
+                        end
+                    else
+                        break
+                    end
+                end
+                if j <= toIdx and isSym(tokens[j], "=") then
+                    -- Rename RHS in enclosing scope BEFORE declaring LHS bindings
+                    local rhsEnd = findInlineExprEnd(tokens, j + 1, toIdx, true)
+                    renameTokenRange(tokens, j + 1, rhsEnd, scopeStack)
+                    for _, idx in ipairs(lhsNames) do
+                        addToScopeForce(scopeStack[#scopeStack], tokens[idx].value)
+                        local mapped = findInScopes(scopeStack, tokens[idx].value)
+                        if mapped then tokens[idx].value = mapped end
+                    end
+                    i = rhsEnd + 1
+                else
+                    for _, idx in ipairs(lhsNames) do
+                        addToScopeForce(scopeStack[#scopeStack], tokens[idx].value)
+                        local mapped = findInScopes(scopeStack, tokens[idx].value)
+                        if mapped then tokens[idx].value = mapped end
+                    end
+                    i = j
+                end
+            end
+
+        elseif #inlineScopes > 0 and isKw(tok, "for") then
+            -- Find matching `do` at depth 0
+            local doIdx = nil
+            local pDepth = 0
+            for j = i + 1, toIdx do
+                if isSym(tokens[j], "(") or isSym(tokens[j], "{") or isSym(tokens[j], "[") then pDepth = pDepth + 1
+                elseif isSym(tokens[j], ")") or isSym(tokens[j], "}") or isSym(tokens[j], "]") then pDepth = pDepth - 1
+                elseif pDepth == 0 and isKw(tokens[j], "do") then doIdx = j; break end
+            end
+            if doIdx then
+                local sepIdx = nil
+                for j = i + 1, doIdx - 1 do
+                    if isSym(tokens[j], "=") or isKw(tokens[j], "in") then sepIdx = j; break end
+                end
+                if sepIdx then
+                    -- Rename bounds / iterator expressions in enclosing scope first
+                    renameTokenRange(tokens, sepIdx + 1, doIdx - 1, scopeStack)
+                    local fScope = pushInlineScope("for", false)
+                    for j = i + 1, sepIdx - 1 do
+                        if tokens[j].type == "IDENTIFIER" then
+                            addToScopeForce(fScope, tokens[j].value)
+                            local mapped = findInScopes(scopeStack, tokens[j].value)
+                            if mapped then tokens[j].value = mapped end
+                        end
+                    end
+                    i = doIdx + 1
+                else
+                    pushInlineScope("for", false)
+                    i = doIdx + 1
+                end
+            else
+                i = i + 1
+            end
+
+        elseif #inlineScopes > 0 and isKw(tok, "while") then
+            pushInlineScope("while", true)
+            i = i + 1
+
+        elseif #inlineScopes > 0 and isKw(tok, "if") then
+            pushInlineScope("if", false)
+            i = i + 1
+
+        elseif #inlineScopes > 0 and isKw(tok, "elseif") then
+            -- Close previous clause's locals and open fresh scope for elseif condition/body
+            if inlineScopes[#inlineScopes] and inlineScopes[#inlineScopes].kind == "if" then
+                scopeStack[#scopeStack] = newScope()
+            end
+            i = i + 1
+
+        elseif #inlineScopes > 0 and isKw(tok, "else") then
+            if inlineScopes[#inlineScopes] and inlineScopes[#inlineScopes].kind == "if" then
+                scopeStack[#scopeStack] = newScope()
+            end
+            i = i + 1
+
+        elseif #inlineScopes > 0 and isKw(tok, "do") then
+            local top = inlineScopes[#inlineScopes]
+            if top and top.expectDo then
+                top.expectDo = false
+            else
+                pushInlineScope("block", false)
+            end
+            i = i + 1
+
+        elseif #inlineScopes > 0 and isKw(tok, "repeat") then
+            pushInlineScope("repeat", false)
+            i = i + 1
+
+        elseif #inlineScopes > 0 and isKw(tok, "until") then
+            -- `until` condition executes inside the repeat scope; rename it, then pop.
+            local condEnd = findInlineExprEnd(tokens, i + 1, toIdx, false)
+            renameTokenRange(tokens, i + 1, condEnd, scopeStack)
+            if inlineScopes[#inlineScopes] and inlineScopes[#inlineScopes].kind == "repeat" then
+                popInlineScope()
+            end
+            i = condEnd + 1
+
+        elseif #inlineScopes > 0 and isKw(tok, "end") then
+            popInlineScope()
+            i = i + 1
+
+        elseif tok.type == "IDENTIFIER" then
+            if not isProtectedPosition(tokens, i, delimStack) then
+                local mapped = findInScopes(scopeStack, tok.value)
+                if mapped then
+                    tok.value = mapped
+                end
+            end
+            i = i + 1
+        else
+            i = i + 1
+        end
+    end
+
+    -- Safety unwind in case of unbalanced inline scopes
+    while #scopeStack > initialScopeDepth do
+        table.remove(scopeStack)
+    end
+end
+
+local function renameTokens(tokens, scopeStack)
+    if not tokens or #tokens == 0 then return end
+    renameTokenRange(tokens, 1, #tokens, scopeStack)
+end
+
+-- Extract 'local' variable names from a LocalStatement (skipping Lua 5.4 <const>/<close> attributes)
 local function collectLocalNames(node)
     local names = {}
     local tokens = node.vars and node.vars.tokens or {}
-    for _, tok in ipairs(tokens) do
-        if tok.type == "IDENTIFIER" then
+    for i, tok in ipairs(tokens) do
+        if tok.type == "IDENTIFIER" and not isLua54Attrib(tokens, i) then
             table.insert(names, tok.value)
         end
     end
@@ -90,6 +506,15 @@ local function collectParamNames(headTokens)
         end
     end
     return names
+end
+
+-- Returns true if a FunctionStatement head defines a colon method (`function a:b(...)`)
+local function isColonMethodHead(headTokens)
+    for _, tok in ipairs(headTokens or {}) do
+        if isSym(tok, "(") then break end
+        if isSym(tok, ":") then return true end
+    end
+    return false
 end
 
 -- Extract variable names from ForStatement head (numeric for loop)
@@ -141,10 +566,8 @@ local function walkAndRename(node, scopeStack)
         walkAndRename(node.body, scopeStack)
 
     elseif t == "GenericStatement" then
-        -- Handle `local` declarations inside GenericStatement tokens
         local tokens = node.tokens
         if tokens and #tokens >= 2 and tokens[1].type == "KEYWORD" and tokens[1].value == "local" then
-            -- `local function` (name already hoisted in the block pre-scan)?
             local isLocalFunction = false
             for i = 2, #tokens do
                 if tokens[i].type == "KEYWORD" and tokens[i].value == "function" then
@@ -156,29 +579,29 @@ local function walkAndRename(node, scopeStack)
             if isLocalFunction then
                 renameTokens(tokens, scopeStack)
             else
-                -- The initializer (RHS of `=`) is evaluated in the ENCLOSING
-                -- scope, BEFORE the new locals are declared. Rename it first so
-                -- `local x = x or 5` reads the outer x, not the new binding.
+                -- Find the top-level `=` (not inside `{ ... }`)
                 local eqIdx = nil
+                local depth = 0
                 for i = 2, #tokens do
-                    if tokens[i].type == "SYMBOL" and tokens[i].value == "=" then eqIdx = i; break end
+                    if isSym(tokens[i], "(") or isSym(tokens[i], "{") or isSym(tokens[i], "[") then
+                        depth = depth + 1
+                    elseif isSym(tokens[i], ")") or isSym(tokens[i], "}") or isSym(tokens[i], "]") then
+                        depth = depth - 1
+                    elseif depth == 0 and isSym(tokens[i], "=") then
+                        eqIdx = i
+                        break
+                    end
                 end
                 local upto = eqIdx and (eqIdx - 1) or #tokens
                 if eqIdx then
-                    local rhs = {}
-                    for i = eqIdx + 1, #tokens do rhs[#rhs + 1] = tokens[i] end
-                    renameTokens(rhs, scopeStack)
+                    renameTokenRange(tokens, eqIdx + 1, #tokens, scopeStack)
                 end
-                -- Now declare the new local names (LHS identifiers)...
                 for i = 2, upto do
-                    if tokens[i].type == "IDENTIFIER" then
+                    if tokens[i].type == "IDENTIFIER" and not isLua54Attrib(tokens, i) then
                         addToScopeForce(scopeStack[#scopeStack], tokens[i].value)
                     end
                 end
-                -- ...and rename the LHS with the new bindings in scope.
-                local lhs = {}
-                for i = 2, upto do lhs[#lhs + 1] = tokens[i] end
-                renameTokens(lhs, scopeStack)
+                renameTokenRange(tokens, 2, upto, scopeStack)
             end
         else
             renameTokens(tokens, scopeStack)
@@ -193,9 +616,6 @@ local function walkAndRename(node, scopeStack)
         -- nothing to rename
 
     elseif t == "LocalStatement" then
-        -- The initializer is evaluated in the ENCLOSING scope, before the new
-        -- locals are declared, so rename it FIRST (old bindings still visible),
-        -- then add the new bindings and rename the declared names.
         if node.values and node.values.tokens then
             renameTokens(node.values.tokens, scopeStack)
         end
@@ -215,7 +635,6 @@ local function walkAndRename(node, scopeStack)
             if node.vars.type == "Expression" then
                 renameTokens(node.vars.tokens, scopeStack)
             elseif type(node.vars) == "table" and node.vars[1] then
-                -- multiple var expressions
                 for _, v in ipairs(node.vars) do
                     if v.tokens then renameTokens(v.tokens, scopeStack) end
                 end
@@ -229,25 +648,19 @@ local function walkAndRename(node, scopeStack)
 
     elseif t == "WhileStatement" then
         renameTokens(node.condition and node.condition.tokens, scopeStack)
-        -- the loop body is its own block scope (locals must not leak out)
         local wScope = newScope()
         table.insert(scopeStack, wScope)
         walkAndRename(node.body, scopeStack)
         table.remove(scopeStack)
 
     elseif t == "ForStatement" then
-        -- Numeric-for head: `<var> = <start>, <limit> [, <step>]`. The bound
-        -- expressions are evaluated in the ENCLOSING scope; only the control
-        -- variable belongs to the fresh loop scope. Rename the bounds first.
         local head = node.head or {}
         local eqIdx = nil
         for i = 1, #head do
             if head[i].type == "SYMBOL" and head[i].value == "=" then eqIdx = i; break end
         end
         if eqIdx then
-            local bounds = {}
-            for i = eqIdx + 1, #head do bounds[#bounds + 1] = head[i] end
-            renameTokens(bounds, scopeStack)
+            renameTokenRange(head, eqIdx + 1, #head, scopeStack)
         end
         local fScope = newScope()
         table.insert(scopeStack, fScope)
@@ -255,17 +668,12 @@ local function walkAndRename(node, scopeStack)
         for _, name in ipairs(forVarNames) do
             addToScope(fScope, name)
         end
-        -- Rename only the control variable (bounds already renamed above).
-        local ctrl = {}
         local upto = eqIdx and (eqIdx - 1) or #head
-        for i = 1, upto do ctrl[#ctrl + 1] = head[i] end
-        renameTokens(ctrl, scopeStack)
+        renameTokenRange(head, 1, upto, scopeStack)
         walkAndRename(node.body, scopeStack)
         table.remove(scopeStack)
 
     elseif t == "ForInStatement" then
-        -- The iterator explist (`in <exps>`) is evaluated in the ENCLOSING
-        -- scope, so rename it before the loop variables are declared.
         renameTokens(node.exps and node.exps.tokens, scopeStack)
         local fiScope = newScope()
         table.insert(scopeStack, fiScope)
@@ -278,8 +686,6 @@ local function walkAndRename(node, scopeStack)
         table.remove(scopeStack)
 
     elseif t == "RepeatStatement" then
-        -- body and the `until` condition share one block scope (the condition
-        -- can reference locals declared in the body)
         local rScope = newScope()
         table.insert(scopeStack, rScope)
         walkAndRename(node.body, scopeStack)
@@ -287,8 +693,6 @@ local function walkAndRename(node, scopeStack)
         table.remove(scopeStack)
 
     elseif t == "IfStatement" then
-        -- each clause body (and the else body) is its own block scope, so a
-        -- local declared in one clause does not leak into siblings or outward
         for _, clause in ipairs(node.clauses) do
             renameTokens(clause.condition and clause.condition.tokens, scopeStack)
             local cScope = newScope()
@@ -304,38 +708,47 @@ local function walkAndRename(node, scopeStack)
         end
 
     elseif t == "FunctionStatement" then
-        -- Function creates new scope
-        local fnScope = newScope()
-        table.insert(scopeStack, fnScope)
-
-        -- Add parameters
-        local paramNames = collectParamNames(node.head)
-        for _, name in ipairs(paramNames) do
-            addToScope(fnScope, name)
+        local head = node.head or {}
+        local parenIdx = nil
+        for i, tok in ipairs(head) do
+            if isSym(tok, "(") then parenIdx = i; break end
         end
 
-        -- Rename function name if local
+        -- Add local function name to OUTER scope before pushing fnScope
         if node.isLocal then
-            -- The function name is the first identifier in the head
-            for _, tok in ipairs(node.head or {}) do
+            for _, tok in ipairs(head) do
                 if tok.type == "IDENTIFIER" then
-                    -- Add to OUTER scope first (creates the obfuscated binding)
-                    if #scopeStack >= 2 then
-                        addToScope(scopeStack[#scopeStack - 1], tok.value)
-                    end
-                    -- Then add to INNER scope using THE SAME obfuscated name
-                    -- so recursive calls and outer references stay in sync
-                    local obfuscatedName = findInScopes(scopeStack, tok.value)
-                    fnScope.map[tok.value] = obfuscatedName
-                    table.insert(fnScope.names, tok.value)
+                    addToScope(scopeStack[#scopeStack], tok.value)
                     break
                 end
             end
         end
 
-        -- Rename the head tokens using OUTER scope (function name might be set by outer)
-        if #scopeStack >= 2 then
-            renameTokens(node.head, scopeStack)
+        -- Rename the function name part (before `(`) using the OUTER scope only
+        local nameEnd = parenIdx and (parenIdx - 1) or #head
+        if nameEnd >= 1 then
+            renameTokenRange(head, 1, nameEnd, scopeStack)
+        end
+
+        -- Create inner function scope
+        local fnScope = newScope()
+        table.insert(scopeStack, fnScope)
+
+        -- Colon method (`function obj:method(...)`) has an implicit `self` parameter
+        -- whose name must remain literal `self` and shadow any outer `self` binding.
+        if isColonMethodHead(head) then
+            fnScope.map["self"] = "self"
+        end
+
+        -- Add explicit parameters
+        local paramNames = collectParamNames(head)
+        for _, name in ipairs(paramNames) do
+            addToScopeForce(fnScope, name)
+        end
+
+        -- Rename parameter list (from `(` onward) using fnScope
+        if parenIdx then
+            renameTokenRange(head, parenIdx, #head, scopeStack)
         end
 
         walkAndRename(node.body, scopeStack)
@@ -357,52 +770,20 @@ end
 
 function RenameVariablesInAST(ast)
     local globalScope = newScope()
-    -- Pre-populate with common Lua globals so they don't get renamed
-    -- (but they can be shadowed by locals)
     local globals = {"print", "type", "tostring", "tonumber", "ipairs", "pairs",
         "next", "select", "unpack", "pcall", "xpcall", "error", "assert",
         "require", "dofile", "load", "loadfile", "rawget", "rawset",
         "rawequal", "setmetatable", "getmetatable", "math", "string",
         "table", "io", "os", "debug", "_G", "coroutine", "bit32", "utf8",
-        "CollectTracingData", "GetResourceState", "AddEventHandler",
-        "TriggerServerEvent", "TriggerClientEvent", "Citizen", "Config", "ESX",
-        -- string methods
-        "byte", "char", "find", "format", "gmatch", "gsub", "len", "lower",
-        "match", "rep", "reverse", "sub", "upper",
-        -- table methods
-        "concat", "insert", "maxn", "remove", "sort",
-        -- math methods
-        "abs", "acos", "asin", "atan", "atan2", "ceil", "cos", "cosh",
-        "deg", "exp", "floor", "fmod", "frexp", "ldexp", "log", "log10",
-        "max", "min", "modf", "pow", "rad", "random", "randomseed", "sin",
-        "sinh", "sqrt", "tan", "tanh",
-        -- io methods
-        "close", "flush", "input", "lines", "open", "output", "popen",
-        "read", "tmpfile", "type", "write",
-        -- os methods
-        "clock", "date", "difftime", "execute", "exit", "getenv", "remove",
-        "rename", "setlocale", "time", "tmpname",
-        -- coroutine methods
-        "create", "isyieldable", "resume", "running", "status", "wrap",
-        "yield",
-        -- debug methods
-        "debug", "gethook", "getinfo", "getlocal", "getmetatable",
-        "getregistry", "getupvalue", "getuservalue", "sethook", "setlocal",
-        "setmetatable", "setupvalue", "setuservalue", "traceback",
-        "upvalueid", "upvaluejoin",
-        -- bit32 methods
-        "arshift", "band", "bnot", "bor", "btest", "bxor", "extract",
-        "lrotate", "lshift", "replace", "rrotate", "rshift",
     }
     for _, name in ipairs(globals) do
-        globalScope.map[name] = name -- identity mapping (not renamed)
+        globalScope.map[name] = name
     end
 
     local scopeStack = { globalScope }
     walkAndRename(ast, scopeStack)
 end
 
--- Keep old function signature for compatibility (not used in new pipeline)
 function RenameVariables(code, length)
     return code
 end

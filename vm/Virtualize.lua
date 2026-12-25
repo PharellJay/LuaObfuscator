@@ -76,11 +76,39 @@ function VirtualizeAST(body)
     -- whose base object is one of these can't be safely virtualized (the renamer
     -- would rewrite the base in the AST but not in our opaque replacement, and
     -- recursion would hit a nil global), so those stay native.
+    -- `declaredLocals` tracks explicit `local x` declarations separately so
+    -- forward-declared functions (`local f; function f() ... end`) also stay
+    -- native instead of writing to a global while the renamer rewrites `f`.
     local chunkLocals = {}
+    local declaredLocals = {}
+    local function markDeclared(name)
+        chunkLocals[name] = true
+        declaredLocals[name] = true
+    end
     for _, stmt in ipairs(body) do
         if stmt.type == "LocalStatement" and stmt.vars then
-            for _, tok in ipairs(stmt.vars.tokens or {}) do
-                if tok.type == "IDENTIFIER" then chunkLocals[tok.value] = true end
+            local toks = stmt.vars.tokens or {}
+            for i, tok in ipairs(toks) do
+                if tok.type == "IDENTIFIER"
+                    and not (toks[i - 1] and toks[i - 1].value == "<" and toks[i + 1] and toks[i + 1].value == ">") then
+                    markDeclared(tok.value)
+                end
+            end
+        elseif stmt.type == "GenericStatement" and stmt.tokens and stmt.tokens[1]
+            and stmt.tokens[1].type == "KEYWORD" and stmt.tokens[1].value == "local" then
+            local toks = stmt.tokens
+            for i = 2, #toks do
+                if toks[i].type == "SYMBOL" and toks[i].value == "=" then break end
+                if toks[i].type == "KEYWORD" and toks[i].value == "function" then
+                    if toks[i + 1] and toks[i + 1].type == "IDENTIFIER" then
+                        chunkLocals[toks[i + 1].value] = true
+                    end
+                    break
+                end
+                if toks[i].type == "IDENTIFIER"
+                    and not (toks[i - 1] and toks[i - 1].value == "<" and toks[i + 1] and toks[i + 1].value == ">") then
+                    markDeclared(toks[i].value)
+                end
             end
         elseif stmt.type == "FunctionStatement" and stmt.isLocal and stmt.head[1] then
             chunkLocals[stmt.head[1].value] = true
@@ -105,6 +133,9 @@ function VirtualizeAST(body)
                 or names[h.name])
             -- dotted/colon only when the base object is a global (not a chunk local)
             and (not h.isDotted or not chunkLocals[h.base])
+            -- non-dotted functions matching a prior `local name` declaration stay
+            -- native so the renamer and assignment target cannot diverge
+            and (h.isDotted or not declaredLocals[h.name])
             -- must not reference a chunk-level local (the VM would read it as a
             -- nil global); such functions stay native
             and not refsChunkLocal(stmt, chunkLocals)
